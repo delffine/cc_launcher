@@ -89,6 +89,33 @@ function Get-CachedData {
     return $data
 }
 
+# Per-variant stats: /v1/models/{model}/endpoints (availability differs per provider variant).
+function Get-EndpointStats {
+    param($Pricing, [int]$TtlMin)
+    $file = Join-Path $script:CacheDir 'endpoints.json'
+    $cached = @{}
+    if (Test-Path $file) {
+        try {
+            $c = Get-Content -Raw -Encoding UTF8 $file | ConvertFrom-Json
+            foreach ($p in $c.data.PSObject.Properties) { $cached[$p.Name] = $p.Value }
+            $age = ((Get-Date) - [datetime]$c.fetchedAt).TotalMinutes
+            if (-not $script:ForceRefresh -and $age -lt $TtlMin) { return $cached }
+        } catch { }
+    }
+    $names = @($Pricing | ForEach-Object { [string]$_.model } | Select-Object -Unique)
+    Write-Host (UF 'endpoints' @($names.Count)) -ForegroundColor DarkGray
+    $fetched = @{}
+    foreach ($n in $names) {
+        try {
+            $r = Invoke-GwGet ('/v1/models/' + $n + '/endpoints')
+            foreach ($e in @($r.data)) { $fetched[[string]$e.id] = $e }
+        } catch { }
+    }
+    if ($fetched.Count -eq 0) { return $cached }   # gateway failed: fall back to stale cache
+    [pscustomobject]@{ fetchedAt = (Get-Date).ToString('o'); data = $fetched } | ConvertTo-Json -Depth 12 | Set-Content -Encoding UTF8 $file
+    return $fetched
+}
+
 # ------------------------------------------------------------- helpers ------
 function NormName {
     param([string]$s)
@@ -112,6 +139,12 @@ function FmtCtx {
     if ($c -ge 1000000) { return ('{0:0.##}M' -f ($c / 1000000)) }
     return ('{0:0}k' -f ($c / 1000))
 }
+function FmtUp {
+    param($u7, $u24, [bool]$lowc)
+    $a = if ($null -eq $u7) { '-' } else { ('{0:0.0}' -f $u7) }
+    $b = if ($null -eq $u24) { '-' } else { ('{0:0.0}' -f $u24) }
+    return ($a + '/' + $b + $(if ($lowc) { '*' } else { '' }))
+}
 
 function Get-EffPrice {
     param($Variant, [double]$C)
@@ -130,8 +163,31 @@ function Get-EffPrice {
     return [pscustomobject]@{ inp = $inp; out = $out; cr = $cr; tiered = ($null -ne $tier) }
 }
 
+function Find-Meta {
+    param([string]$Name, $ById, $ByNorm)
+    if ($ById.ContainsKey($Name)) { return $ById[$Name] }
+    $n = NormName $Name
+    if ($ByNorm.ContainsKey($n)) { return $ByNorm[$n] }
+    foreach ($k in $ById.Keys) {
+        $kn = NormName $k
+        if ($kn -eq $n -or $kn.EndsWith($n)) { return $ById[$k] }
+    }
+    return $null
+}
+
+# Top-N rows plus every favorite (favorites are always shown).
+function Select-View {
+    param($Ranking, [int]$N)
+    $out = @()
+    $all = @($Ranking)
+    for ($j = 0; $j -lt $all.Count; $j++) {
+        if ($j -lt $N -or $all[$j].fav) { $out += $all[$j] }
+    }
+    return $out
+}
+
 function Get-Ranking {
-    param($Pricing, $Models, [double]$C)
+    param($Pricing, $Models, $Eps, [double]$C)
 
     $minCtx = ToD $script:Cfg.filters.minContextWindow
     $minUp  = ToD $script:Cfg.filters.minUptime24
@@ -141,6 +197,7 @@ function Get-Ranking {
     $wOut = ToD $script:Cfg.weights.output
     $excl = @(); if ($script:Cfg.exclude) { $excl = @($script:Cfg.exclude) }
 
+    # Eligible models (criteria applied) and all models (for favorites outside the criteria).
     $byId = @{}; $byNorm = @{}
     foreach ($x in $Models) {
         if ($x.type -ne 'chat') { continue }
@@ -152,37 +209,47 @@ function Get-Ranking {
         $k = NormName ([string]$x.display_name)
         if (-not $byNorm.ContainsKey($k)) { $byNorm[$k] = $x }
     }
+    $anyById = @{}; $anyNorm = @{}
+    foreach ($x in $Models) {
+        $anyById[[string]$x.id] = $x
+        $k = NormName ([string]$x.display_name)
+        if (-not $anyNorm.ContainsKey($k)) { $anyNorm[$k] = $x }
+    }
+
+    $favN = @{}
+    foreach ($f in @($script:Cfg.favorites)) { if ($f) { $favN[(NormName ([string]$f))] = $true } }
 
     $rows = @()
     foreach ($m in $Pricing) {
         $name = [string]$m.model
-        $skip = $false
-        foreach ($e in $excl) {
-            if ($e -and $name.ToLower().Contains(([string]$e).ToLower())) { $skip = $true; break }
-        }
-        if ($skip) { continue }
-
-        $meta = $null
-        if ($byId.ContainsKey($name)) { $meta = $byId[$name] }
-        if ($null -eq $meta) {
-            $n = NormName $name
-            if ($byNorm.ContainsKey($n)) { $meta = $byNorm[$n] }
-        }
-        if ($null -eq $meta) {
-            $n = NormName $name
-            foreach ($k in $byId.Keys) {
-                $kn = NormName $k
-                if ($kn -eq $n -or $kn.EndsWith($n)) { $meta = $byId[$k]; break }
+        $metaE = Find-Meta $name $byId $byNorm
+        $metaA = Find-Meta $name $anyById $anyNorm
+        $meta  = if ($metaE) { $metaE } else { $metaA }
+        $isFav = $favN.ContainsKey((NormName $name)) -or ($meta -and $favN.ContainsKey((NormName ([string]$meta.display_name))))
+        if (-not $isFav) {
+            if ($null -eq $metaE) { continue }
+            $skip = $false
+            foreach ($e in $excl) {
+                if ($e -and $name.ToLower().Contains(([string]$e).ToLower())) { $skip = $true; break }
             }
+            if ($skip) { continue }
         }
-        if ($null -eq $meta) { continue }
-
-        $up = $null
-        try { if ($meta.uptime_pct) { $up = ToD $meta.uptime_pct.'24h' } } catch { $up = $null }
-        if ($null -ne $up -and $null -ne $minUp -and $up -lt $minUp) { continue }
 
         $best = $null
         foreach ($v in $m.variants) {
+            # Uptime is per variant (provider), not per model.
+            # Stats are keyed by pinAs (the default variant's addressAs is the bare model name).
+            $statKey = if ($v.pinAs) { [string]$v.pinAs } else { [string]$v.addressAs }
+            $st = $null
+            if ($Eps -and $Eps.ContainsKey($statKey)) { $st = $Eps[$statKey] }
+            $up24 = $null; $up7 = $null; $lowc = $false
+            if ($st) {
+                $up24 = if ($st.metrics_24h) { ToD $st.metrics_24h.availability_pct } else { $null }
+                $up7  = ToD $st.availability_pct
+                $lowc = [bool]$st.low_confidence
+            }
+            if (-not $isFav -and $null -ne $up24 -and $null -ne $minUp -and $up24 -lt $minUp) { continue }
+
             $ep = Get-EffPrice $v $C
             if ($null -eq $ep.inp -or $null -eq $ep.out) { continue }
             if ($exFree -and $ep.inp -eq 0 -and $ep.out -eq 0) { continue }
@@ -192,6 +259,7 @@ function Get-Ranking {
                     score = $score; alias = [string]$v.addressAs
                     inp = $ep.inp; out = $ep.out; cr = $ep.cr
                     tiered = $ep.tiered; provider = [string]$v.providerAlias
+                    up24 = $up24; up7 = $up7; lowc = $lowc
                 }
             }
         }
@@ -200,14 +268,17 @@ function Get-Ranking {
         $rows += [pscustomobject]@{
             score   = [math]::Round($best.score, 3)
             model   = $name
-            display = [string]$meta.display_name
+            display = if ($meta) { [string]$meta.display_name } else { $name }
+            fav     = [bool]$isFav
             alias   = $best.alias
             provider= $best.provider
             inp     = [math]::Round($best.inp, 2)
             out     = [math]::Round($best.out, 2)
             cr      = [math]::Round($best.cr, 2)
-            ctx     = (ToD $meta.context_window)
-            uptime  = $up
+            ctx     = if ($meta) { ToD $meta.context_window } else { $null }
+            up24    = $best.up24
+            up7     = $best.up7
+            lowc    = $best.lowc
             tiered  = $best.tiered
         }
     }
@@ -295,8 +366,9 @@ function Show-Rows {
     $i = 0
     foreach ($r in $Rows) {
         $i++
-        $line = '{0,3}  {1,-30}  {2,-28}  {3,7}  {4,7}  {5,6}  {6,4}' -f `
-            $i, (Trunc $r.display 30), (Trunc $r.alias 28), $r.inp, $r.out, (FmtCtx $r.ctx), (Get-ToolMark $r.alias $Probe)
+        $mark = if ($r.fav) { '+ ' } else { '' }
+        $line = '{0,3}  {1,-30}  {2,-28}  {3,7}  {4,7}  {5,6}  {6,4}  {7,13}' -f `
+            $i, (Trunc ($mark + $r.display) 30), (Trunc $r.alias 28), $r.inp, $r.out, (FmtCtx $r.ctx), (Get-ToolMark $r.alias $Probe), (FmtUp $r.up7 $r.up24 $r.lowc)
         Write-Host $line
     }
     Write-Host ''
@@ -356,14 +428,16 @@ $ttl = [int]$script:Cfg.cacheTtlMinutes
 try {
     $pricing = Get-CachedData 'pricing' '/v1/pricing' $ttl
     $models  = Get-CachedData 'models'  '/v1/models?all=true' $ttl
+    $eps     = Get-EndpointStats $pricing $ttl
 } catch {
     Write-Host (U 'fetchFail') -ForegroundColor Red
     Write-Host $_.Exception.Message -ForegroundColor DarkRed
     exit 3
 }
 
-$ranking = Get-Ranking $pricing $models ([double]$Ctx)
-$script:CheapestAlias = if ($ranking.Count -gt 0) { $ranking[0].alias } else { $null }
+$ranking = Get-Ranking $pricing $models $eps ([double]$Ctx)
+$cheap = @($ranking | Where-Object { -not $_.fav })
+$script:CheapestAlias = if ($cheap.Count -gt 0) { $cheap[0].alias } else { $null }
 $probe = Load-Probe
 
 if ($script:UsedStale) { Write-Host (U 'fetchFail') -ForegroundColor Yellow }
@@ -372,14 +446,14 @@ if ($script:UsedStale) { Write-Host (U 'fetchFail') -ForegroundColor Yellow }
 if ($List) {
     Show-Header
     if ($ranking.Count -eq 0) { Write-Host (U 'noModels') -ForegroundColor Red; exit 0 }
-    $viewTop = @($ranking | Select-Object -First ([int]$script:TopN))
+    $viewTop = @(Select-View $ranking ([int]$script:TopN))
     Show-Rows $viewTop $probe
     exit 0
 }
 
 # ---------- probe top ----------
 if ($ProbeTop) {
-    $probeRows = @($ranking | Select-Object -First ([int]$script:TopN))
+    $probeRows = @(Select-View $ranking ([int]$script:TopN))
     Write-Host (UF 'probeStart' @($probeRows.Count)) -ForegroundColor Cyan
     foreach ($r in $probeRows) {
         $res = Invoke-ToolProbe $r.alias ([int]$script:Cfg.probe.timeoutSeconds)
@@ -409,8 +483,10 @@ while ($true) {
         try {
             $pricing = Get-CachedData 'pricing' '/v1/pricing' 0
             $models  = Get-CachedData 'models'  '/v1/models?all=true' 0
-            $ranking = Get-Ranking $pricing $models ([double]$Ctx)
-            $script:CheapestAlias = if ($ranking.Count -gt 0) { $ranking[0].alias } else { $null }
+            $eps     = Get-EndpointStats $pricing 0
+            $ranking = Get-Ranking $pricing $models $eps ([double]$Ctx)
+            $cheap = @($ranking | Where-Object { -not $_.fav })
+            $script:CheapestAlias = if ($cheap.Count -gt 0) { $cheap[0].alias } else { $null }
             $script:UsedStale = $false
         } catch { Write-Host (U 'fetchFail') -ForegroundColor Red }
         $script:ForceRefresh = $false
@@ -421,9 +497,9 @@ while ($true) {
 
     if ($showAll) {
         Write-Host (UF 'allTitle' @([math]::Min(30, $ranking.Count))) -ForegroundColor Yellow
-        $view = $ranking | Select-Object -First 30
+        $view = @(Select-View $ranking 30)
     } else {
-        $view = $ranking | Select-Object -First $script:TopN
+        $view = @(Select-View $ranking ([int]$script:TopN))
     }
     Show-Rows $view $probe
     Write-Host (U 'menu') -ForegroundColor DarkGray
