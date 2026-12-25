@@ -100,7 +100,7 @@ score = 0.15·input + 0.35·cacheRead + 0.50·output   (₽ за 1M токено
 
 ## Установка
 ```bat
-git clone https://github.com/<you>/cc_launcher
+git clone https://github.com/delffine/cc_launcher
 cd cc_launcher
 install.bat
 ```
